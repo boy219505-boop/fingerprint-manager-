@@ -85,7 +85,8 @@ async def complete(phone,code=None,password=None):
  new=TelegramClient(str(target),int(API_ID),API_HASH); await new.connect(); me=await new.get_me()
  with db() as c: c.execute("INSERT INTO accounts VALUES(?,?,?,?)",(aid,phone,session_name,datetime.now(timezone.utc).isoformat()))
  live_clients[aid]=new; pending.pop(phone,None)
- return {"status":"connected","account_id":aid,"name":" ".join(z for z in [me.first_name,me.last_name] if z) or phone}
+ display_name=" ".join(z for z in [getattr(me,"first_name",None),getattr(me,"last_name",None)] if z) if me else phone
+ return {"status":"connected","account_id":aid,"name":display_name or phone}
 
 @app.post("/api/telegram/code",dependencies=[Depends(admin)])
 async def telegram_code(x:Code): return await complete(x.phone.strip(),code=x.code.strip())
