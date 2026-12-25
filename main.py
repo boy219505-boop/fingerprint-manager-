@@ -53,7 +53,13 @@ def admin(authorization:Optional[str]=Header(None)):
  return True
 
 def client_for(aid):
- if aid in live_clients and live_clients[aid].is_connected(): return live_clients[aid]
+ existing=live_clients.get(aid)
+ if existing and existing.is_connected(): return existing
+ if existing:
+  try:
+   if existing.is_connected(): import asyncio; asyncio.create_task(existing.disconnect())
+  except Exception: pass
+  live_clients.pop(aid,None)
  with db() as c: row=c.execute("SELECT * FROM accounts WHERE id=?",(aid,)).fetchone()
  if not row: raise HTTPException(404,"Akun tidak ditemukan.")
  if not API_ID or not API_HASH: raise HTTPException(503,"Telegram API ID/Hash belum diatur.")
@@ -221,7 +227,7 @@ async def sync(x:Sync):
 @app.get("/api/fingerprints",dependencies=[Depends(admin)])
 def fingerprints(account_id="",platform="",q="",chat_ids=""):
  sql="SELECT f.*,COALESCE(a.phone,'Input manual') AS phone FROM fingerprints f LEFT JOIN accounts a ON a.id=f.account_id WHERE 1=1"; args=[]
- if account_id: sql+=" AND f.account_id=?"; args.append(account_id)
+ if account_id: sql+=" AND (f.account_id=? OR f.account_id IS NULL)"; args.append(account_id)
  if platform in ("Android","iOS"): sql+=" AND f.platform=?"; args.append(platform)
  if q: sql+=" AND f.fingerprint LIKE ?"; args.append("%"+q+"%")
  if chat_ids:
@@ -259,15 +265,15 @@ def export_txt(account_id="",platform="",q="",chat_ids=""):
  rows=fingerprints(account_id,platform,q,chat_ids)
  lines=["REKAP FINGERPRINT SPESIAL","="*28,""]
  for i,r in enumerate(rows,1):
-  lines.extend([f"{i}. {r['fingerprint']}",f"   Platform: {r['platform']}",f"   Status: {r['usage_status']}",""])
+  lines.extend([f"{i}. {r['fingerprint']}",f"   Sumber: {'Input manual' if r['phone']=='Input manual' else 'Telegram'}",f"   Platform: {r['platform']}",f"   Status: {r['usage_status']}",""])
  content="\n".join(lines)
  return StreamingResponse(iter([content.encode("utf-8")]),media_type="text/plain; charset=utf-8",headers={"Content-Disposition":"attachment; filename=rekap_fingerprint.txt"})
 
 @app.get("/api/export.xlsx",dependencies=[Depends(admin)])
 def export(account_id="",platform="",q="",chat_ids=""):
  rows=fingerprints(account_id,platform,q,chat_ids); wb=Workbook(); ws=wb.active; ws.title="Fingerprints"
- ws.append(["Fingerprint","Platform","Status Penggunaan"])
- for r in rows: ws.append([r["fingerprint"],r["platform"],r["usage_status"]])
+ ws.append(["Fingerprint","Sumber","Platform","Status Penggunaan"])
+ for r in rows: ws.append([r["fingerprint"],"Input manual" if r["phone"]=="Input manual" else "Telegram",r["platform"],r["usage_status"]])
  out=BytesIO(); wb.save(out); out.seek(0)
  return StreamingResponse(out,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":"attachment; filename=fingerprints.xlsx"})
 app.mount("/",StaticFiles(directory=ROOT/"static",html=True),name="static")
