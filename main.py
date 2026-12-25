@@ -1,6 +1,6 @@
 import os, re, uuid, sqlite3, secrets
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, time
 from typing import Optional
 from io import BytesIO
 from fastapi import FastAPI, HTTPException, Depends, Header
@@ -31,6 +31,7 @@ class Phone(BaseModel): phone:str
 class Code(Phone): code:str
 class TwoFA(Phone): password:str
 class Sync(BaseModel): account_id:str; chat_ids:list[str]
+class Recap(BaseModel): account_id:str; chat_ids:list[str]; start_date:str; end_date:str; keyword:str='Fingerprint spesial!'
 
 def admin(authorization:Optional[str]=Header(None)):
  if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401,"Login admin diperlukan.")
@@ -106,6 +107,25 @@ async def telegram_2fa(x:TwoFA): return await complete(x.phone.strip(),password=
 @app.get("/api/accounts",dependencies=[Depends(admin)])
 def accounts():
  with db() as c: return [dict(r) for r in c.execute("SELECT id,phone,created_at FROM accounts ORDER BY created_at DESC")]
+@app.delete("/api/accounts/{aid}",dependencies=[Depends(admin)])
+async def delete_account(aid:str):
+ with db() as c: row=c.execute("SELECT session_file FROM accounts WHERE id=?",(aid,)).fetchone()
+ if not row: raise HTTPException(404,"Akun tidak ditemukan.")
+ cli=live_clients.pop(aid,None)
+ if cli:
+  try:
+   if cli.is_connected(): await cli.disconnect()
+  except Exception: pass
+ with db() as c:
+  c.execute("DELETE FROM fingerprints WHERE account_id=?",(aid,))
+  c.execute("DELETE FROM accounts WHERE id=?",(aid,))
+ session_path=SESSION_DIR/row["session_file"]
+ for p in [session_path,Path(str(session_path)+"-journal"),Path(str(session_path)+"-wal"),Path(str(session_path)+"-shm")]:
+  try:
+   if p.exists(): p.unlink()
+  except OSError: pass
+ return {"deleted":True,"account_id":aid}
+
 @app.get("/api/accounts/{aid}/chats",dependencies=[Depends(admin)])
 async def chats(aid):
  cli=client_for(aid)
@@ -133,27 +153,48 @@ async def chat_messages(aid:str,chat_id:str,q:str="",limit:int=50):
   raise HTTPException(400,"Gagal memuat pesan chat: "+str(e))
 
 def norm(s): return re.sub(r"\s+"," ",s).strip()
-@app.post("/api/sync",dependencies=[Depends(admin)])
-async def sync(x:Sync):
- cli=client_for(x.account_id)
+
+async def run_recap(account_id,chat_ids,start_dt,end_dt,keyword):
+ cli=client_for(account_id)
  if not cli.is_connected(): await cli.connect()
- start=datetime(2026,1,1,tzinfo=timezone.utc); scanned=saved=0
- for cid in x.chat_ids:
+ scanned=saved=0; failures=[]
+ for cid in chat_ids:
   try:
-   entity=await cli.get_entity(int(cid)); title=getattr(entity,"title",None) or getattr(entity,"username",None) or str(cid)
+   entity=await cli.get_entity(int(cid))
+   title=getattr(entity,"title",None) or getattr(entity,"username",None) or str(cid)
    async for m in cli.iter_messages(entity):
-    if not m.date or m.date<start: break
+    if not m.date: continue
+    if m.date<start_dt: break
+    if m.date>end_dt: continue
     scanned+=1; body=m.message or ""
-    if "Fingerprint spesial!" not in body: continue
+    if keyword.casefold() not in body.casefold(): continue
     for line in body.splitlines():
      fp=norm(line)
      if fp.endswith("|1") or fp.endswith("|2"):
       plat="Android" if fp.endswith("|1") else "iOS"
       with db() as c:
-       cur=c.execute("INSERT OR IGNORE INTO fingerprints(account_id,chat_id,chat_name,fingerprint,platform,message_date,created_at) VALUES(?,?,?,?,?,?,?)",(x.account_id,str(cid),title,fp,plat,m.date.isoformat(),datetime.now(timezone.utc).isoformat()))
+       cur=c.execute("INSERT OR IGNORE INTO fingerprints(account_id,chat_id,chat_name,fingerprint,platform,message_date,created_at) VALUES(?,?,?,?,?,?,?)",(account_id,str(cid),title,fp,plat,m.date.isoformat(),datetime.now(timezone.utc).isoformat()))
        saved+=cur.rowcount
-  except Exception: continue
- return {"scanned_messages":scanned,"new_fingerprints":saved}
+  except Exception as e:
+   failures.append({"chat_id":str(cid),"error":str(e)[:240]})
+ return {"scanned_messages":scanned,"new_fingerprints":saved,"failed_chats":failures}
+
+@app.post("/api/recap",dependencies=[Depends(admin)])
+async def recap(x:Recap):
+ if not x.chat_ids: raise HTTPException(400,"Pilih minimal satu chat.")
+ try:
+  start=date.fromisoformat(x.start_date); end=date.fromisoformat(x.end_date)
+ except ValueError: raise HTTPException(400,"Format tanggal harus YYYY-MM-DD.")
+ if end<start: raise HTTPException(400,"Tanggal akhir tidak boleh sebelum tanggal awal.")
+ if (end-start).days>366: raise HTTPException(400,"Rentang rekap maksimal 366 hari.")
+ start_dt=datetime.combine(start,time.min,tzinfo=timezone.utc)
+ end_dt=datetime.combine(end,time.max,tzinfo=timezone.utc)
+ keyword=x.keyword.strip() or "Fingerprint spesial!"
+ return await run_recap(x.account_id,x.chat_ids,start_dt,end_dt,keyword)
+
+@app.post("/api/sync",dependencies=[Depends(admin)])
+async def sync(x:Sync):
+ return await run_recap(x.account_id,x.chat_ids,datetime(2026,1,1,tzinfo=timezone.utc),datetime.now(timezone.utc),"Fingerprint spesial!")
 
 @app.get("/api/fingerprints",dependencies=[Depends(admin)])
 def fingerprints(account_id="",platform="",q=""):
@@ -168,6 +209,15 @@ def delete_fp(fid:int):
  with db() as c: cur=c.execute("DELETE FROM fingerprints WHERE id=?",(fid,))
  if not cur.rowcount: raise HTTPException(404,"Data tidak ditemukan.")
  return {"deleted":True}
+@app.get("/api/export.txt",dependencies=[Depends(admin)])
+def export_txt(account_id="",platform="",q=""):
+ rows=fingerprints(account_id,platform,q)
+ lines=["REKAP FINGERPRINT SPESIAL","="*28,""]
+ for i,r in enumerate(rows,1):
+  lines.extend([f"{i}. {r['fingerprint']}",f"   Akun: {r['phone']}",f"   Chat: {r['chat_name']}",f"   Platform: {r['platform']}",f"   Tanggal: {r['message_date']}",""])
+ content="\n".join(lines)
+ return StreamingResponse(iter([content.encode("utf-8")]),media_type="text/plain; charset=utf-8",headers={"Content-Disposition":"attachment; filename=rekap_fingerprint.txt"})
+
 @app.get("/api/export.xlsx",dependencies=[Depends(admin)])
 def export(account_id="",platform=""):
  rows=fingerprints(account_id,platform,""); wb=Workbook(); ws=wb.active; ws.title="Fingerprints"
