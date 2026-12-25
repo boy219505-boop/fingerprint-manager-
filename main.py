@@ -232,7 +232,7 @@ def fingerprints(account_id="",platform="",q="",chat_ids=""):
  if q: sql+=" AND f.fingerprint LIKE ?"; args.append("%"+q+"%")
  if chat_ids:
   ids=[v for v in chat_ids.split(",") if v]
-  if ids: sql+=" AND f.chat_id IN ("+",".join("?" for _ in ids)+")"; args.extend(ids)
+  if ids: sql+=" AND (f.chat_id IN ("+",".join("?" for _ in ids)+") OR f.account_id IS NULL)"; args.extend(ids)
  sql+=" ORDER BY f.message_date DESC"
  with db() as c: return [dict(r) for r in c.execute(sql,args)]
 @app.post("/api/fingerprints/manual",dependencies=[Depends(admin)])
