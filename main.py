@@ -28,6 +28,13 @@ with db() as c:
  cols={r["name"] for r in c.execute("PRAGMA table_info(fingerprints)")}
  if "usage_status" not in cols: c.execute("ALTER TABLE fingerprints ADD COLUMN usage_status TEXT NOT NULL DEFAULT 'Belum digunakan'")
 
+FINGERPRINT_RE=re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]+(?:\\|[A-Za-z0-9+/=_-]+){3,}\\|[12](?![A-Za-z0-9+/=_-])")
+# Remove legacy rows that were previously accepted merely because a line ended in |1 or |2.
+with db() as c:
+ for row in c.execute("SELECT id,fingerprint FROM fingerprints").fetchall():
+  if not FINGERPRINT_RE.fullmatch(row["fingerprint"] or ""):
+   c.execute("DELETE FROM fingerprints WHERE id=?",(row["id"],))
+
 class Login(BaseModel): password:str
 class Phone(BaseModel): phone:str
 class Code(Phone): code:str
@@ -157,7 +164,7 @@ async def chat_messages(aid:str,chat_id:str,q:str="",limit:int=50):
 
 def norm(s): return re.sub(r"\s+"," ",s).strip()
 
-FINGERPRINT_RE=re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]+(?:\|[A-Za-z0-9+/=_-]+){3,}\|[12](?![A-Za-z0-9+/=_-])")
+
 
 async def run_recap(account_id,chat_ids,start_dt,end_dt,keyword):
  cli=client_for(account_id)
