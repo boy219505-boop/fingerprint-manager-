@@ -24,7 +24,9 @@ def db():
  c=sqlite3.connect(DB_PATH); c.row_factory=sqlite3.Row; return c
 with db() as c:
  c.execute("CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,phone TEXT,session_file TEXT,created_at TEXT)")
- c.execute("""CREATE TABLE IF NOT EXISTS fingerprints(id INTEGER PRIMARY KEY AUTOINCREMENT,account_id TEXT,chat_id TEXT,chat_name TEXT,fingerprint TEXT,platform TEXT,message_date TEXT,created_at TEXT,UNIQUE(account_id,chat_id,fingerprint))""")
+ c.execute("""CREATE TABLE IF NOT EXISTS fingerprints(id INTEGER PRIMARY KEY AUTOINCREMENT,account_id TEXT,chat_id TEXT,chat_name TEXT,fingerprint TEXT,platform TEXT,message_date TEXT,created_at TEXT,usage_status TEXT NOT NULL DEFAULT 'Belum digunakan',UNIQUE(account_id,chat_id,fingerprint))""")
+ cols={r["name"] for r in c.execute("PRAGMA table_info(fingerprints)")}
+ if "usage_status" not in cols: c.execute("ALTER TABLE fingerprints ADD COLUMN usage_status TEXT NOT NULL DEFAULT 'Belum digunakan'")
 
 class Login(BaseModel): password:str
 class Phone(BaseModel): phone:str
@@ -32,6 +34,7 @@ class Code(Phone): code:str
 class TwoFA(Phone): password:str
 class Sync(BaseModel): account_id:str; chat_ids:list[str]
 class Recap(BaseModel): account_id:str; chat_ids:list[str]; start_date:str; end_date:str; keyword:str='Fingerprint spesial!'
+class UsageUpdate(BaseModel): status:str
 
 def admin(authorization:Optional[str]=Header(None)):
  if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401,"Login admin diperlukan.")
@@ -154,11 +157,13 @@ async def chat_messages(aid:str,chat_id:str,q:str="",limit:int=50):
 
 def norm(s): return re.sub(r"\s+"," ",s).strip()
 
+FINGERPRINT_RE=re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]+(?:\|[A-Za-z0-9+/=_-]+){3,}\|[12](?![A-Za-z0-9+/=_-])")
+
 async def run_recap(account_id,chat_ids,start_dt,end_dt,keyword):
  cli=client_for(account_id)
  if not cli.is_connected(): await cli.connect()
  scanned=saved=0; failures=[]
- for cid in chat_ids:
+ for cid in dict.fromkeys(chat_ids):
   try:
    entity=await cli.get_entity(int(cid))
    title=getattr(entity,"title",None) or getattr(entity,"username",None) or str(cid)
@@ -166,15 +171,15 @@ async def run_recap(account_id,chat_ids,start_dt,end_dt,keyword):
     if not m.date: continue
     if m.date<start_dt: break
     if m.date>end_dt: continue
-    scanned+=1; body=m.message or ""
+    body=m.message or ""
     if keyword.casefold() not in body.casefold(): continue
-    for line in body.splitlines():
-     fp=norm(line)
-     if fp.endswith("|1") or fp.endswith("|2"):
-      plat="Android" if fp.endswith("|1") else "iOS"
-      with db() as c:
-       cur=c.execute("INSERT OR IGNORE INTO fingerprints(account_id,chat_id,chat_name,fingerprint,platform,message_date,created_at) VALUES(?,?,?,?,?,?,?)",(account_id,str(cid),title,fp,plat,m.date.isoformat(),datetime.now(timezone.utc).isoformat()))
-       saved+=cur.rowcount
+    scanned+=1
+    for match in FINGERPRINT_RE.findall(body):
+     fp=norm(match)
+     plat="Android" if fp.endswith("|1") else "iOS"
+     with db() as c:
+      cur=c.execute("INSERT OR IGNORE INTO fingerprints(account_id,chat_id,chat_name,fingerprint,platform,message_date,created_at,usage_status) VALUES(?,?,?,?,?,?,?,?)",(account_id,str(cid),title,fp,plat,m.date.isoformat(),datetime.now(timezone.utc).isoformat(),"Belum digunakan"))
+      saved+=cur.rowcount
   except Exception as e:
    failures.append({"chat_id":str(cid),"error":str(e)[:240]})
  return {"scanned_messages":scanned,"new_fingerprints":saved,"failed_chats":failures}
@@ -201,9 +206,15 @@ def fingerprints(account_id="",platform="",q=""):
  sql="SELECT f.*,a.phone FROM fingerprints f JOIN accounts a ON a.id=f.account_id WHERE 1=1"; args=[]
  if account_id: sql+=" AND f.account_id=?"; args.append(account_id)
  if platform in ("Android","iOS"): sql+=" AND f.platform=?"; args.append(platform)
- if q: sql+=" AND (f.fingerprint LIKE ? OR f.chat_name LIKE ?)"; args.extend(["%"+q+"%","%"+q+"%"])
+ if q: sql+=" AND f.fingerprint LIKE ?"; args.append("%"+q+"%")
  sql+=" ORDER BY f.message_date DESC"
  with db() as c: return [dict(r) for r in c.execute(sql,args)]
+@app.patch("/api/fingerprints/{fid}/usage",dependencies=[Depends(admin)])
+def update_usage(fid:int,x:UsageUpdate):
+ if x.status not in ("Belum digunakan","Sudah digunakan"): raise HTTPException(400,"Status penggunaan tidak valid.")
+ with db() as c: cur=c.execute("UPDATE fingerprints SET usage_status=? WHERE id=?",(x.status,fid))
+ if not cur.rowcount: raise HTTPException(404,"Fingerprint tidak ditemukan.")
+ return {"updated":True,"status":x.status}
 @app.delete("/api/fingerprints/{fid}",dependencies=[Depends(admin)])
 def delete_fp(fid:int):
  with db() as c: cur=c.execute("DELETE FROM fingerprints WHERE id=?",(fid,))
@@ -214,15 +225,15 @@ def export_txt(account_id="",platform="",q=""):
  rows=fingerprints(account_id,platform,q)
  lines=["REKAP FINGERPRINT SPESIAL","="*28,""]
  for i,r in enumerate(rows,1):
-  lines.extend([f"{i}. {r['fingerprint']}",f"   Akun: {r['phone']}",f"   Chat: {r['chat_name']}",f"   Platform: {r['platform']}",f"   Tanggal: {r['message_date']}",""])
+  lines.extend([f"{i}. {r['fingerprint']}",f"   Platform: {r['platform']}",f"   Status: {r['usage_status']}",""])
  content="\n".join(lines)
  return StreamingResponse(iter([content.encode("utf-8")]),media_type="text/plain; charset=utf-8",headers={"Content-Disposition":"attachment; filename=rekap_fingerprint.txt"})
 
 @app.get("/api/export.xlsx",dependencies=[Depends(admin)])
 def export(account_id="",platform="",q=""):
  rows=fingerprints(account_id,platform,q); wb=Workbook(); ws=wb.active; ws.title="Fingerprints"
- ws.append(["Akun Telegram","Chat","Fingerprint","Platform","Tanggal Pesan"])
- for r in rows: ws.append([r["phone"],r["chat_name"],r["fingerprint"],r["platform"],r["message_date"]])
+ ws.append(["Fingerprint","Platform","Status Penggunaan"])
+ for r in rows: ws.append([r["fingerprint"],r["platform"],r["usage_status"]])
  out=BytesIO(); wb.save(out); out.seek(0)
  return StreamingResponse(out,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":"attachment; filename=fingerprints.xlsx"})
 app.mount("/",StaticFiles(directory=ROOT/"static",html=True),name="static")
