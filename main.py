@@ -28,7 +28,7 @@ with db() as c:
  cols={r["name"] for r in c.execute("PRAGMA table_info(fingerprints)")}
  if "usage_status" not in cols: c.execute("ALTER TABLE fingerprints ADD COLUMN usage_status TEXT NOT NULL DEFAULT 'Belum digunakan'")
 
-FINGERPRINT_RE=re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]+(?:\\|[A-Za-z0-9+/=_-]+){3,}\\|[12](?![A-Za-z0-9+/=_-])")
+FINGERPRINT_RE=re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]+(?:\|[A-Za-z0-9+/=_-]+){3,}\|[12](?![A-Za-z0-9+/=_-])")
 # Remove legacy rows that were previously accepted merely because a line ended in |1 or |2.
 with db() as c:
  for row in c.execute("SELECT id,fingerprint FROM fingerprints").fetchall():
