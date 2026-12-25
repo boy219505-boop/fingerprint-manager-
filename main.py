@@ -42,6 +42,7 @@ class TwoFA(Phone): password:str
 class Sync(BaseModel): account_id:str; chat_ids:list[str]
 class Recap(BaseModel): account_id:str; chat_ids:list[str]; start_date:str; end_date:str; keyword:str='Fingerprint spesial!'
 class UsageUpdate(BaseModel): status:str
+class ManualFingerprints(BaseModel): text:str
 
 def admin(authorization:Optional[str]=Header(None)):
  if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401,"Login admin diperlukan.")
@@ -66,6 +67,9 @@ def client_for(aid):
    with db() as c: c.execute("UPDATE accounts SET session_file=? WHERE id=?",(corrected.name,aid))
    stored=corrected
  cli=TelegramClient(str(stored),int(API_ID),API_HASH)
+ # Keep a strong reference for the lifetime of the FastAPI process.
+ # Otherwise Telethon background tasks can be destroyed after the request.
+ live_clients[aid]=cli
  return cli
 
 @app.get("/api/health")
@@ -139,11 +143,17 @@ async def delete_account(aid:str):
 @app.get("/api/accounts/{aid}/chats",dependencies=[Depends(admin)])
 async def chats(aid):
  cli=client_for(aid)
- if not cli.is_connected(): await cli.connect()
- out=[]
- async for d in cli.iter_dialogs():
-  if d.is_group or d.is_channel or d.is_user: out.append({"id":str(d.id),"title":d.name or str(d.id)})
- return out
+ try:
+  if not cli.is_connected(): await cli.connect()
+  out=[]
+  async for d in cli.iter_dialogs():
+   if d.is_group or d.is_channel or d.is_user: out.append({"id":str(d.id),"title":d.name or str(d.id)})
+  return out
+ except Exception as e:
+  from telethon.errors import AuthKeyUnregisteredError, SessionRevokedError
+  if isinstance(e,(AuthKeyUnregisteredError,SessionRevokedError)):
+   raise HTTPException(409,"Session Telegram tidak terdaftar atau dicabut. Hubungkan ulang akun Telegram.")
+  raise HTTPException(502,"Gagal mengambil daftar chat Telegram: "+str(e)[:300])
 
 @app.get("/api/accounts/{aid}/chats/{chat_id}/messages",dependencies=[Depends(admin)])
 async def chat_messages(aid:str,chat_id:str,q:str="",limit:int=50):
@@ -210,7 +220,7 @@ async def sync(x:Sync):
 
 @app.get("/api/fingerprints",dependencies=[Depends(admin)])
 def fingerprints(account_id="",platform="",q="",chat_ids=""):
- sql="SELECT f.*,a.phone FROM fingerprints f JOIN accounts a ON a.id=f.account_id WHERE 1=1"; args=[]
+ sql="SELECT f.*,COALESCE(a.phone,'Input manual') AS phone FROM fingerprints f LEFT JOIN accounts a ON a.id=f.account_id WHERE 1=1"; args=[]
  if account_id: sql+=" AND f.account_id=?"; args.append(account_id)
  if platform in ("Android","iOS"): sql+=" AND f.platform=?"; args.append(platform)
  if q: sql+=" AND f.fingerprint LIKE ?"; args.append("%"+q+"%")
@@ -219,6 +229,20 @@ def fingerprints(account_id="",platform="",q="",chat_ids=""):
   if ids: sql+=" AND f.chat_id IN ("+",".join("?" for _ in ids)+")"; args.extend(ids)
  sql+=" ORDER BY f.message_date DESC"
  with db() as c: return [dict(r) for r in c.execute(sql,args)]
+@app.post("/api/fingerprints/manual",dependencies=[Depends(admin)])
+def add_manual_fingerprints(x:ManualFingerprints):
+ matches=FINGERPRINT_RE.findall(x.text or "")
+ if not matches: raise HTTPException(400,"Tidak ditemukan kode fingerprint lengkap. Pastikan setiap kode berakhir dengan |1 atau |2.")
+ now=datetime.now(timezone.utc).isoformat(); added=0; duplicates=0
+ with db() as c:
+  for fp in dict.fromkeys(norm(v) for v in matches):
+   platform="Android" if fp.endswith("|1") else "iOS"
+   exists=c.execute("SELECT id FROM fingerprints WHERE account_id IS NULL AND fingerprint=?",(fp,)).fetchone()
+   if exists: duplicates+=1; continue
+   c.execute("INSERT INTO fingerprints(account_id,chat_id,chat_name,fingerprint,platform,message_date,created_at,usage_status) VALUES(NULL,'manual','Input manual',?,?,?,?,'Belum digunakan')",(fp,platform,now,now))
+   added+=1
+ return {"added":added,"duplicates":duplicates,"found":len(set(matches))}
+
 @app.patch("/api/fingerprints/{fid}/usage",dependencies=[Depends(admin)])
 def update_usage(fid:int,x:UsageUpdate):
  if x.status not in ("Belum digunakan","Sudah digunakan"): raise HTTPException(400,"Status penggunaan tidak valid.")
