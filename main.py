@@ -219,8 +219,8 @@ def export_txt(account_id="",platform="",q=""):
  return StreamingResponse(iter([content.encode("utf-8")]),media_type="text/plain; charset=utf-8",headers={"Content-Disposition":"attachment; filename=rekap_fingerprint.txt"})
 
 @app.get("/api/export.xlsx",dependencies=[Depends(admin)])
-def export(account_id="",platform=""):
- rows=fingerprints(account_id,platform,""); wb=Workbook(); ws=wb.active; ws.title="Fingerprints"
+def export(account_id="",platform="",q=""):
+ rows=fingerprints(account_id,platform,q); wb=Workbook(); ws=wb.active; ws.title="Fingerprints"
  ws.append(["Akun Telegram","Chat","Fingerprint","Platform","Tanggal Pesan"])
  for r in rows: ws.append([r["phone"],r["chat_name"],r["fingerprint"],r["platform"],r["message_date"]])
  out=BytesIO(); wb.save(out); out.seek(0)
