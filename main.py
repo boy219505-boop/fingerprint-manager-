@@ -202,11 +202,14 @@ async def sync(x:Sync):
  return await run_recap(x.account_id,x.chat_ids,datetime(2026,1,1,tzinfo=timezone.utc),datetime.now(timezone.utc),"Fingerprint spesial!")
 
 @app.get("/api/fingerprints",dependencies=[Depends(admin)])
-def fingerprints(account_id="",platform="",q=""):
+def fingerprints(account_id="",platform="",q="",chat_ids=""):
  sql="SELECT f.*,a.phone FROM fingerprints f JOIN accounts a ON a.id=f.account_id WHERE 1=1"; args=[]
  if account_id: sql+=" AND f.account_id=?"; args.append(account_id)
  if platform in ("Android","iOS"): sql+=" AND f.platform=?"; args.append(platform)
  if q: sql+=" AND f.fingerprint LIKE ?"; args.append("%"+q+"%")
+ if chat_ids:
+  ids=[v for v in chat_ids.split(",") if v]
+  if ids: sql+=" AND f.chat_id IN ("+",".join("?" for _ in ids)+")"; args.extend(ids)
  sql+=" ORDER BY f.message_date DESC"
  with db() as c: return [dict(r) for r in c.execute(sql,args)]
 @app.patch("/api/fingerprints/{fid}/usage",dependencies=[Depends(admin)])
@@ -221,8 +224,8 @@ def delete_fp(fid:int):
  if not cur.rowcount: raise HTTPException(404,"Data tidak ditemukan.")
  return {"deleted":True}
 @app.get("/api/export.txt",dependencies=[Depends(admin)])
-def export_txt(account_id="",platform="",q=""):
- rows=fingerprints(account_id,platform,q)
+def export_txt(account_id="",platform="",q="",chat_ids=""):
+ rows=fingerprints(account_id,platform,q,chat_ids)
  lines=["REKAP FINGERPRINT SPESIAL","="*28,""]
  for i,r in enumerate(rows,1):
   lines.extend([f"{i}. {r['fingerprint']}",f"   Platform: {r['platform']}",f"   Status: {r['usage_status']}",""])
@@ -230,8 +233,8 @@ def export_txt(account_id="",platform="",q=""):
  return StreamingResponse(iter([content.encode("utf-8")]),media_type="text/plain; charset=utf-8",headers={"Content-Disposition":"attachment; filename=rekap_fingerprint.txt"})
 
 @app.get("/api/export.xlsx",dependencies=[Depends(admin)])
-def export(account_id="",platform="",q=""):
- rows=fingerprints(account_id,platform,q); wb=Workbook(); ws=wb.active; ws.title="Fingerprints"
+def export(account_id="",platform="",q="",chat_ids=""):
+ rows=fingerprints(account_id,platform,q,chat_ids); wb=Workbook(); ws=wb.active; ws.title="Fingerprints"
  ws.append(["Fingerprint","Platform","Status Penggunaan"])
  for r in rows: ws.append([r["fingerprint"],r["platform"],r["usage_status"]])
  out=BytesIO(); wb.save(out); out.seek(0)
