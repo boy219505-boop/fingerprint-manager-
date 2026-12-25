@@ -45,7 +45,17 @@ def client_for(aid):
  with db() as c: row=c.execute("SELECT * FROM accounts WHERE id=?",(aid,)).fetchone()
  if not row: raise HTTPException(404,"Akun tidak ditemukan.")
  if not API_ID or not API_HASH: raise HTTPException(503,"Telegram API ID/Hash belum diatur.")
- return TelegramClient(str(SESSION_DIR/row["session_file"]),int(API_ID),API_HASH)
+ # Telethon appends ".session" unless the supplied path already has that suffix.
+ # Migrate older files that were saved without the suffix.
+ stored=SESSION_DIR/row["session_file"]
+ if not str(stored).endswith(".session"):
+  corrected=Path(str(stored)+".session")
+  if stored.exists() and not corrected.exists(): stored.replace(corrected)
+  if corrected.exists():
+   with db() as c: c.execute("UPDATE accounts SET session_file=? WHERE id=?",(corrected.name,aid))
+   stored=corrected
+ cli=TelegramClient(str(stored),int(API_ID),API_HASH)
+ return cli
 
 @app.get("/api/health")
 def health(): return {"status":"ok"}
@@ -78,7 +88,7 @@ async def complete(phone,code=None,password=None):
   from telethon.errors import SessionPasswordNeededError
   if isinstance(e,SessionPasswordNeededError): raise HTTPException(409,"2FA_REQUIRED")
   raise HTTPException(400,"Login Telegram gagal: "+str(e))
- aid=uuid.uuid4().hex; session_name="account-"+aid
+ aid=uuid.uuid4().hex; session_name="account-"+aid+".session"
  old=Path(cli.session.filename); cli.session.save(); await cli.disconnect()
  target=SESSION_DIR/session_name
  if old.exists(): old.replace(target)
