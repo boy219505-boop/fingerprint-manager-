@@ -105,6 +105,23 @@ async def chats(aid):
   if d.is_group or d.is_channel or d.is_user: out.append({"id":str(d.id),"title":d.name or str(d.id)})
  return out
 
+@app.get("/api/accounts/{aid}/chats/{chat_id}/messages",dependencies=[Depends(admin)])
+async def chat_messages(aid:str,chat_id:str,q:str="",limit:int=50):
+ if limit<1 or limit>100: raise HTTPException(400,"Batas pesan harus 1 sampai 100.")
+ cli=client_for(aid)
+ if not cli.is_connected(): await cli.connect()
+ try:
+  entity=await cli.get_entity(int(chat_id))
+  out=[]
+  async for m in cli.iter_messages(entity,limit=limit,search=(q.strip() or None)):
+   if not m.message: continue
+   sender=getattr(m,"sender",None)
+   sender_name=" ".join(z for z in [getattr(sender,"first_name",None),getattr(sender,"last_name",None)] if z) or getattr(sender,"title",None) or ""
+   out.append({"id":m.id,"date":m.date.isoformat() if m.date else None,"sender":sender_name,"text":m.message})
+  return {"chat_id":chat_id,"count":len(out),"messages":out}
+ except Exception as e:
+  raise HTTPException(400,"Gagal memuat pesan chat: "+str(e))
+
 def norm(s): return re.sub(r"\s+"," ",s).strip()
 @app.post("/api/sync",dependencies=[Depends(admin)])
 async def sync(x:Sync):
